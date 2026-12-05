@@ -1,78 +1,93 @@
 # ISPConfig Mail Dashboard
 
-This repository contains the full-stack Mail Dashboard for monitoring ISPConfig mail logs (`/var/log/mail.log`). It features a real-time, premium UI to track Sent Emails, Bounces, Deferred Emails, and identifies the top domains/emails causing errors.
+A full-stack dashboard for monitoring a Postfix mail server (ISPConfig) from its `/var/log/mail.log`.
+I built it to run on **4 production mail servers**, so I could see bounces, deferrals, spam blocks and blacklist status without grepping logs by hand.
 
-## Repository Strategy for Multiple Servers
+**Stack:** Node.js (Express) · SQLite · React (Vite) · PM2 · Nginx
 
-Since you have **4 different VPS servers**, this project is designed to use a **Single Shared Repository**. 
+![Dashboard](docs/screenshots/dashboard.png)
 
-You only need **one** repository (e.g., `mail_server_dashboard`). You push the code to this single repo, and then you SSH into **Server 1, Server 2, Server 3, and Server 4** and `git clone` this exact same repository on all of them. 
+## Features
+- **Live overview:** sent, delivered, bounced and deferred mail, active queue, and invalid addresses
+- **Per-provider breakdown:** Gmail, Yahoo, Outlook and others, so you can see who is rejecting your mail
+- **Spam monitoring:** domains marking you as spam, and incoming spam blocked
+- **Message trace:** follow one message by queue ID, sender or recipient
+- **Reputation check:** looks up the server IP on 24 DNS blacklists (Spamhaus, Barracuda, SpamCop, UCEPROTECT…)
+- **Domain auth check:** SPF, DKIM, DMARC, MX and NS for your sending domains
+- **Postfix blocklist manager:** block a bad domain or address from the UI (`/etc/postfix/blocked_transports`)
+- **Time ranges:** last hour, today, 24h, 3 days, 7 days, 30 days, all
 
-* **Benefit**: When you make an update to the dashboard, you only push it once. All 4 servers can just `git pull` the same update. The dashboard will automatically read the local `/var/log/mail.log` of whichever server it is currently running on, dynamically showing the correct server's data.
+| Daily sender volume | Gmail bounces | Blocklist manager |
+|---|---|---|
+| ![Sender volume](docs/screenshots/sender-volume.png) | ![Gmail bounces](docs/screenshots/gmail-bounces.png) | ![Blocked targets](docs/screenshots/blocked-targets.png) |
 
----
+*Screenshots use demo mode. All data is fake.*
 
-## Deployment Instructions (For Each Server)
+## How it works
+1. A parser tails `/var/log/mail.log` and stores each delivery attempt in SQLite (one row per recipient).
+2. The Express API runs indexed SQL queries for the selected time range.
+3. The React UI shows the results and refreshes every 5 minutes.
 
-Follow these steps on **every** Ubuntu Server (Server 1 to 4) where you want to run the dashboard.
-
-### 1. Clone the Code
-SSH into your server and run:
+## Try it locally (demo mode, no mail server needed)
 ```bash
 git clone https://github.com/AbdullahbinAmin/mail_server_dashboard.git
 cd mail_server_dashboard
+
+cd server && npm install && DEMO_MODE=true node index.js   # API on http://127.0.0.1:3001
+# second terminal
+cd client && npm install && npm run dev                    # UI on http://127.0.0.1:5173
 ```
 
-### 2. Install Dependencies
-You need to install the Node packages for both the backend (server) and the frontend (client):
-```bash
-# Install Backend
-cd server
-npm install
+## Deploy on a mail server
+Use one repository for all servers: clone it on each server, and `git pull` to update. Each server reads its own `mail.log`.
 
-# Install Frontend
-cd ../client
-npm install
-```
-
-### 3. Build the Frontend
-Compile the React code for production:
 ```bash
-npm run build
-```
+git clone https://github.com/AbdullahbinAmin/mail_server_dashboard.git
+cd mail_server_dashboard
+cd server && npm ci
+cd ../client && npm ci && npm run build
 
-### 4. Start the Application
-For production, it is highly recommended to use **PM2** to keep the Node.js server running in the background.
-```bash
-# Go back to the server directory
 cd ../server
-
-# Install PM2 globally if you don't have it
 sudo npm install -g pm2
-
-# Start the backend API using PM2
-pm2 start index.js --name "mail-dashboard-api"
-
-# Save the PM2 process so it restarts if the server reboots
-pm2 save
-pm2 startup
+pm2 start index.js --name mail-dashboard-api
+pm2 save && pm2 startup
 ```
 
-### 5. Access the Dashboard
-By default, the backend API runs on port `3001`. You can configure NGINX or Apache on your ISPConfig server to serve the static frontend files located in `client/dist/` and proxy the API requests to `http://localhost:3001/api/stats`.
+The UI is served by the API from `client/dist`.
 
----
+### Secure access (important: mail logs contain personal data)
+By default the API listens on **127.0.0.1 only**. Pick one option:
 
-## Local Development (Windows Preview Mode)
-If you run this code locally on Windows, the backend automatically detects it is not on Linux. Instead of reading `/var/log/mail.log`, it will generate **mock data** so you can preview and edit the UI locally.
+**Option A (recommended): Nginx + HTTPS in front**
+```nginx
+server {
+    listen 443 ssl;
+    server_name mail-dashboard.example.com;
+    # ssl_certificate ... (Let's Encrypt)
+    auth_basic "Mail Dashboard";
+    auth_basic_user_file /etc/nginx/.htpasswd;
+    location / { proxy_pass http://127.0.0.1:3001; }
+}
+```
 
-1. Open a terminal and run the backend: `cd server && node index.js`
-2. Open another terminal and run the frontend: `cd client && npm run dev`
-
-## Demo mode (any OS)
-Run the backend with sample data, no mail server needed:
+**Option B: built-in login**
 ```bash
-cd server && DEMO_MODE=true node index.js
-cd client && npm run dev
+HOST=0.0.0.0 DASHBOARD_USER=admin DASHBOARD_PASSWORD='a-long-random-password' pm2 start index.js --name mail-dashboard-api
 ```
-All sample data is fake (`example.com` / `.example` addresses).
+The server **refuses to start** on a public interface without a login.
+
+### Configuration
+| Variable | Default | Purpose |
+|---|---|---|
+| `HOST` | `127.0.0.1` | Interface to listen on |
+| `PORT` | `3001` | API/UI port |
+| `DASHBOARD_USER` / `DASHBOARD_PASSWORD` | not set | Enables HTTP Basic Auth |
+| `DEMO_MODE` | not set | `true` = sample data, no mail log needed |
+
+The blocklist manager runs `sudo postmap` and `sudo postfix reload`. Allow only those two commands in sudoers for the dashboard user.
+
+## Security and performance notes
+- Input validation: the blocklist only accepts a valid domain or email (no injection into the Postfix map); IP and domain checks are validated.
+- CORS is limited to the local dev server.
+- SQLite runs in WAL mode with composite indexes on `(status, date)`, `(is_invalid, date)` and `(is_spam, date)`; time filters use index-friendly date ranges.
+- Chart data comes from one grouped query with real per-provider counts.

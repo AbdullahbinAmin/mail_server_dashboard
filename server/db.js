@@ -13,6 +13,9 @@ const db = new sqlite3.Database(dbPath);
 
 // Initialize Schema
 db.serialize(() => {
+  // WAL lets the dashboard read while the log parser writes
+  db.run(`PRAGMA journal_mode = WAL`);
+  db.run(`PRAGMA synchronous = NORMAL`);
   // Deliveries Table - Each row represents a single recipient delivery attempt
   db.run(`
     CREATE TABLE IF NOT EXISTS deliveries (
@@ -33,6 +36,11 @@ db.serialize(() => {
   db.run(`CREATE INDEX IF NOT EXISTS idx_date ON deliveries(date)`);
   db.run(`CREATE INDEX IF NOT EXISTS idx_status ON deliveries(status)`);
   db.run(`CREATE INDEX IF NOT EXISTS idx_domain ON deliveries(domain)`);
+  // Composite indexes: most dashboard queries filter by status/flags inside a date range
+  db.run(`CREATE INDEX IF NOT EXISTS idx_status_date ON deliveries(status, date)`);
+  db.run(`CREATE INDEX IF NOT EXISTS idx_invalid_date ON deliveries(is_invalid, date)`);
+  db.run(`CREATE INDEX IF NOT EXISTS idx_spam_date ON deliveries(is_spam, date)`);
+  db.run(`CREATE INDEX IF NOT EXISTS idx_queue_id ON deliveries(queue_id)`);
 
   // Cleanup task: Fix historical data where successful deliveries were incorrectly marked as deferred due to transaction ID matching 'csi'
   db.run(`

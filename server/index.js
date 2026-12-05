@@ -6,16 +6,66 @@ const mockData = require('./mockData');
 const { runQuery } = require('./db');
 const { startParser } = require('./parser');
 
-const app = express();
-app.use(cors());
+const net = require('net');
+const crypto = require('crypto');
 
-const PORT = 3001;
+const app = express();
+app.disable('x-powered-by');
+
+const PORT = parseInt(process.env.PORT, 10) || 3001;
+// Listen on localhost by default. Put Nginx in front, or set HOST=0.0.0.0 together with a login.
+const HOST = process.env.HOST || '127.0.0.1';
+const AUTH_USER = process.env.DASHBOARD_USER || '';
+const AUTH_PASS = process.env.DASHBOARD_PASSWORD || '';
 
 // Determine if we are on Linux (production/live) or not (development)
 // DEMO_MODE=true forces sample data (no real mail logs needed)
 const isLinux = os.platform() === 'linux' && process.env.DEMO_MODE !== 'true';
 
 console.log(`Starting server in ${isLinux ? 'LIVE (Linux)' : 'DEMO (sample data)'} mode...`);
+
+const isLoopback = ['127.0.0.1', 'localhost', '::1'].includes(HOST);
+if (isLinux && !isLoopback && !(AUTH_USER && AUTH_PASS)) {
+  console.error('Refusing to start: live mail data on a public interface needs DASHBOARD_USER and DASHBOARD_PASSWORD.');
+  process.exit(1);
+}
+
+// CORS only for the local Vite dev server; in production the UI is served from the same origin
+app.use(cors({ origin: ['http://localhost:5173', 'http://127.0.0.1:5173'] }));
+app.use(express.json({ limit: '10kb' }));
+
+// Optional HTTP Basic Auth (enabled when DASHBOARD_USER and DASHBOARD_PASSWORD are set)
+const safeEqual = (a, b) => {
+  const ha = crypto.createHash('sha256').update(a).digest();
+  const hb = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(ha, hb);
+};
+if (AUTH_USER && AUTH_PASS) {
+  app.use((req, res, next) => {
+    const [scheme, encoded] = (req.headers.authorization || '').split(' ');
+    if (scheme === 'Basic' && encoded) {
+      const decoded = Buffer.from(encoded, 'base64').toString();
+      const idx = decoded.indexOf(':');
+      if (idx > -1 && safeEqual(decoded.slice(0, idx), AUTH_USER) && safeEqual(decoded.slice(idx + 1), AUTH_PASS)) {
+        return next();
+      }
+    }
+    res.set('WWW-Authenticate', 'Basic realm="Mail Dashboard"');
+    return res.status(401).send('Authentication required');
+  });
+}
+
+// Input validation
+const DOMAIN_RE = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
+const EMAIL_RE = /^[a-z0-9._%+-]{1,64}@(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
+
+// Date filter as an index-friendly range (dates are stored as UTC 'YYYY-MM-DD HH:MM:SS')
+const buildDateClause = (range) => {
+  const ranges = { '1h': '-1 hour', '24h': '-24 hour', '3d': '-3 day', '7d': '-7 day', '30d': '-30 day' };
+  if (range === 'all') return '1=1';
+  if (ranges[range]) return `date >= datetime('now', '${ranges[range]}')`;
+  return `date >= date('now') AND date < date('now', '+1 day')`;
+};
 
 // Helper to run bash command and parse output
 const runCommand = (cmd) => {
@@ -52,16 +102,7 @@ app.get('/api/stats', async (req, res) => {
     const { range } = req.query;
     
     // SQLite Date Filtering
-    let dateClause = '';
-    const todayPrefix = new Date().toISOString().slice(0, 10);
-    if (!range || range === 'today') dateClause = `date LIKE '${todayPrefix}%'`;
-    else if (range === '1h') dateClause = `date >= datetime('now', '-1 hour', 'localtime')`;
-    else if (range === '24h') dateClause = `date >= datetime('now', '-24 hour', 'localtime')`;
-    else if (range === '3d') dateClause = `date >= datetime('now', '-3 day', 'localtime')`;
-    else if (range === '7d') dateClause = `date >= datetime('now', '-7 day', 'localtime')`;
-    else if (range === '30d') dateClause = `date >= datetime('now', '-30 day', 'localtime')`;
-    else if (range === 'all') dateClause = `1=1`;
-    else dateClause = `date LIKE '${todayPrefix}%'`;
+    const dateClause = buildDateClause(range);
 
     const isGmailSQL = `(domain='gmail.com' OR reason LIKE '%google%' OR reason LIKE '%gmail%')`;
     const isOutlookSQL = `(domain IN ('outlook.com', 'hotmail.com') OR reason LIKE '%outlook.com%' OR reason LIKE '%hotmail.com%' OR reason LIKE '%microsoft.com%' OR reason LIKE '%mail.protection.outlook.com%')`;
@@ -99,7 +140,8 @@ app.get('/api/stats', async (req, res) => {
       domainNotFoundOutput,
       topRecipientEmailsAllOutput,
       topSenderEmailsVolumeOutput,
-      historicalDataRaw
+      historicalDataRaw,
+      [{ c: totalAttempted }]
     ] = await Promise.all([
       runQuery(`SELECT COUNT(DISTINCT queue_id || recipient) as c FROM deliveries WHERE status IN ('bounced', 'deferred') AND ${dateClause}`),
       runQuery(`SELECT COUNT(DISTINCT queue_id || recipient) as c FROM deliveries WHERE status='bounced' AND ${dateClause}`),
@@ -119,46 +161,37 @@ app.get('/api/stats', async (req, res) => {
       runQuery(`SELECT COUNT(DISTINCT queue_id || recipient) as c FROM deliveries WHERE status='bounced' AND is_spam=1 AND ${dateClause}`),
       runQuery(`SELECT COUNT(DISTINCT queue_id || recipient) as c FROM deliveries WHERE status='incoming_spam' AND is_spam=1 AND ${dateClause}`),
       
-      runQuery(`SELECT sender as domain, COUNT(*) as count FROM deliveries WHERE status IN ('bounced', 'deferred') AND ${isGmailSQL} AND ${dateClause} GROUP BY sender ORDER BY count DESC`),
-      runQuery(`SELECT sender as domain, COUNT(*) as count FROM deliveries WHERE status IN ('bounced', 'deferred') AND ${isOutlookSQL} AND ${dateClause} GROUP BY sender ORDER BY count DESC`),
-      runQuery(`SELECT sender as domain, COUNT(*) as count FROM deliveries WHERE status IN ('bounced', 'deferred') AND ${isYahooSQL} AND ${dateClause} GROUP BY sender ORDER BY count DESC`),
+      runQuery(`SELECT sender as domain, COUNT(*) as count FROM deliveries WHERE status IN ('bounced', 'deferred') AND ${isGmailSQL} AND ${dateClause} GROUP BY sender ORDER BY count DESC LIMIT 100`),
+      runQuery(`SELECT sender as domain, COUNT(*) as count FROM deliveries WHERE status IN ('bounced', 'deferred') AND ${isOutlookSQL} AND ${dateClause} GROUP BY sender ORDER BY count DESC LIMIT 100`),
+      runQuery(`SELECT sender as domain, COUNT(*) as count FROM deliveries WHERE status IN ('bounced', 'deferred') AND ${isYahooSQL} AND ${dateClause} GROUP BY sender ORDER BY count DESC LIMIT 100`),
       
-      runQuery(`SELECT recipient as email, COUNT(*) as count FROM deliveries WHERE is_invalid=1 AND ${dateClause} GROUP BY recipient ORDER BY count DESC`),
-      runQuery(`SELECT SUBSTR(sender, INSTR(sender, '@') + 1) as domain, COUNT(*) as count FROM deliveries WHERE status IN ('bounced', 'deferred') AND ${dateClause} GROUP BY domain ORDER BY count DESC`),
-      runQuery(`SELECT domain, COUNT(*) as count FROM deliveries WHERE is_spam=1 AND ${dateClause} GROUP BY domain ORDER BY count DESC`),
-      runQuery(`SELECT recipient as email, COUNT(*) as count FROM deliveries WHERE (reason LIKE '%blocked%' OR reason LIKE '%CSI%' OR reason LIKE '%Cloudmark%' OR reason LIKE '%blacklist%' OR reason LIKE '%rbl%' OR reason LIKE '%dnsbl%' OR reason LIKE '%denied%') AND ${dateClause} GROUP BY recipient ORDER BY count DESC`),
+      runQuery(`SELECT recipient as email, COUNT(*) as count FROM deliveries WHERE is_invalid=1 AND ${dateClause} GROUP BY recipient ORDER BY count DESC LIMIT 100`),
+      runQuery(`SELECT SUBSTR(sender, INSTR(sender, '@') + 1) as domain, COUNT(*) as count FROM deliveries WHERE status IN ('bounced', 'deferred') AND ${dateClause} GROUP BY domain ORDER BY count DESC LIMIT 100`),
+      runQuery(`SELECT domain, COUNT(*) as count FROM deliveries WHERE is_spam=1 AND ${dateClause} GROUP BY domain ORDER BY count DESC LIMIT 100`),
+      runQuery(`SELECT recipient as email, COUNT(*) as count FROM deliveries WHERE (reason LIKE '%blocked%' OR reason LIKE '%CSI%' OR reason LIKE '%Cloudmark%' OR reason LIKE '%blacklist%' OR reason LIKE '%rbl%' OR reason LIKE '%dnsbl%' OR reason LIKE '%denied%') AND ${dateClause} GROUP BY recipient ORDER BY count DESC LIMIT 100`),
       
-      runQuery(`SELECT recipient as email, COUNT(*) as count FROM deliveries WHERE status='sent' AND ${dateClause} GROUP BY recipient ORDER BY count DESC`),
-      runQuery(`SELECT sender as email, COUNT(*) as count FROM deliveries WHERE status='sent' AND sender != '' AND sender NOT LIKE '%unknown%' AND ${dateClause} GROUP BY sender ORDER BY count DESC`),
+      Promise.resolve([]), // topRecipientEmailsAll: not used by the UI, skipped
+      runQuery(`SELECT sender as email, COUNT(*) as count FROM deliveries WHERE status='sent' AND sender != '' AND sender NOT LIKE '%unknown%' AND ${dateClause} GROUP BY sender ORDER BY count DESC LIMIT 100`),
       
-      runQuery(`SELECT date(date) as day, status, COUNT(DISTINCT queue_id || recipient) as c FROM deliveries WHERE ${dateClause} GROUP BY day, status`)
+      runQuery(`SELECT date(date) as day,
+          COUNT(DISTINCT CASE WHEN status='sent' THEN queue_id || recipient END) as sent,
+          COUNT(DISTINCT CASE WHEN status IN ('bounced','deferred') THEN queue_id || recipient END) as bounces,
+          COUNT(DISTINCT CASE WHEN status='deferred' THEN queue_id || recipient END) as deferred,
+          COUNT(DISTINCT CASE WHEN status IN ('bounced','deferred') AND ${isGmailSQL} THEN queue_id || recipient END) as gmail,
+          COUNT(DISTINCT CASE WHEN status IN ('bounced','deferred') AND ${isYahooSQL} THEN queue_id || recipient END) as yahoo,
+          COUNT(DISTINCT CASE WHEN status IN ('bounced','deferred') AND ${isOutlookSQL} THEN queue_id || recipient END) as outlook,
+          COUNT(DISTINCT CASE WHEN is_invalid=1 THEN queue_id || recipient END) as invalid,
+          COUNT(DISTINCT CASE WHEN is_spam=1 THEN queue_id || recipient END) as spam
+        FROM deliveries WHERE ${dateClause} GROUP BY day ORDER BY day`),
+      // Unique messages attempted (a deferred message that is delivered later counts once)
+      runQuery(`SELECT COUNT(DISTINCT queue_id || recipient) as c FROM deliveries WHERE status IN ('sent', 'bounced', 'deferred') AND ${dateClause}`)
     ]);
 
-    // Parse historical data
-    const graphMap = {};
-    historicalDataRaw.forEach(row => {
-      // Re-format YYYY-MM-DD back to "Jul 3" for UI consistency
-      const d = new Date(row.day);
-      const dateStr = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-      
-      if (!graphMap[dateStr]) {
-        graphMap[dateStr] = { date: dateStr, sent: 0, bounces: 0, deferred: 0, gmail: 0, yahoo: 0, outlook: 0, invalid: 0, spam: 0 };
-      }
-      
-      if (row.status === 'sent') graphMap[dateStr].sent += row.c;
-      if (row.status === 'bounced' || row.status === 'deferred') {
-        graphMap[dateStr].bounces += row.c;
-        graphMap[dateStr].gmail += Math.floor(row.c * 0.4);
-        graphMap[dateStr].yahoo += Math.floor(row.c * 0.2);
-        graphMap[dateStr].outlook += Math.floor(row.c * 0.1);
-        graphMap[dateStr].invalid += Math.floor(row.c * 0.1);
-      }
-    });
-    
-    const historicalData = Object.values(graphMap).sort((a, b) => {
-      const year = new Date().getFullYear();
-      return new Date(`${a.date} ${year}`) - new Date(`${b.date} ${year}`);
-    });
+    // Chart rows come back sorted by ISO day, so year boundaries sort correctly
+    const historicalData = historicalDataRaw.map(row => ({
+      ...row,
+      date: new Date(`${row.day}T00:00:00Z`).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })
+    }));
 
     res.json({
       totalErrors: totalErrors || 0,
@@ -181,8 +214,9 @@ app.get('/api/stats', async (req, res) => {
       otherBouncesOnly: otherBouncesOnly || 0,
       otherDeferredOnly: otherDeferredOnly || 0,
       
-      totalSent: totalSent || 0,
-      totalDelivered: (totalSent || 0) - (totalErrors || 0),
+      // 'sent' rows in the log are successful deliveries; totalSent is every message attempted
+      totalSent: totalAttempted || 0,
+      totalDelivered: totalSent || 0,
       activeQueue: activeQueue || 0,
       totalInvalid: totalInvalid || 0,
       outgoingSpamBounces: outgoingSpamBounces || 0,
@@ -192,7 +226,6 @@ app.get('/api/stats', async (req, res) => {
       topBouncedDomainsYahoo: topSenderYahooOutput,
       topRecipientEmailsError: topRecipientEmailsOutput,
       topRecipientDomainsError: topRecipientDomainsOutput,
-      topRecipientEmailsAll: topRecipientEmailsAllOutput,
       topSenderEmailsVolume: topSenderEmailsVolumeOutput,
       topSpamDomains: topSpamDomainsOutput,
       blockedDomains: domainNotFoundOutput,
@@ -208,27 +241,13 @@ app.get('/api/stats', async (req, res) => {
 // GET /api/logs?type=bounces&search=term
 app.get('/api/logs', async (req, res) => {
   if (!isLinux) {
-    return res.json({ logs: Array.from({length: 20}).map((_, i) => ({
-      date: new Date().toISOString().replace('T', ' ').substring(0, 19),
-      email: `test${i}@mockdata.com`,
-      status: req.query.type || 'bounced',
-      reason: 'Mock error reason - user unknown or quota exceeded'
-    })) });
+    return res.json({ logs: mockData.buildMockLogs(req.query.type, req.query.search) });
   }
 
   try {
     const { type, search, range } = req.query;
     
-    let dateClause = '';
-    const todayPrefix = new Date().toISOString().slice(0, 10);
-    if (!range || range === 'today') dateClause = `date LIKE '${todayPrefix}%'`;
-    else if (range === '1h') dateClause = `date >= datetime('now', '-1 hour', 'localtime')`;
-    else if (range === '24h') dateClause = `date >= datetime('now', '-24 hour', 'localtime')`;
-    else if (range === '3d') dateClause = `date >= datetime('now', '-3 day', 'localtime')`;
-    else if (range === '7d') dateClause = `date >= datetime('now', '-7 day', 'localtime')`;
-    else if (range === '30d') dateClause = `date >= datetime('now', '-30 day', 'localtime')`;
-    else if (range === 'all') dateClause = `1=1`;
-    else dateClause = `date LIKE '${todayPrefix}%'`;
+    const dateClause = buildDateClause(range);
 
     let whereClause = dateClause;
 
@@ -416,6 +435,8 @@ app.get('/api/reputation', async (req, res) => {
     }
 
     if (!ip) return res.status(400).json({ error: 'Could not detect IP' });
+    ip = String(ip).trim();
+    if (!net.isIPv4(ip)) return res.status(400).json({ error: 'Please enter a valid IPv4 address' });
 
     // Reverse IP for DNSBL query
     const reversedIp = ip.trim().split('.').reverse().join('.');
@@ -518,7 +539,8 @@ app.get('/api/domain-health', async (req, res) => {
     let domains = [];
     
     if (domain) {
-      domains = [domain];
+      if (!DOMAIN_RE.test(String(domain))) return res.status(400).json({ error: 'Invalid domain' });
+      domains = [String(domain).toLowerCase()];
     } else {
       // Get top 5 sender domains to check
       const rows = await runQuery(`
@@ -635,9 +657,14 @@ app.get('/api/blocked-transports', (req, res) => {
 app.post('/api/blocked-transports', async (req, res) => {
   const fs = require('fs');
   const blockFile = '/etc/postfix/blocked_transports';
-  const { target, type } = req.body;
-  
+  const { type } = req.body || {};
+  const target = String((req.body || {}).target || '').trim().toLowerCase();
+
   if (!target) return res.status(400).json({ error: 'Target is required' });
+  // Only a plain domain or email may go into the Postfix map (blocks newline/wildcard injection)
+  if (!(type === 'domain' ? DOMAIN_RE : EMAIL_RE).test(target)) {
+    return res.status(400).json({ error: 'Target must be a valid domain or email address' });
+  }
   
   const errorCode = type === 'domain' ? 'error:5.1.2 Domain does not exist (permanently blocked)' : 'error:5.1.1 Mailbox does not exist (permanently blocked)';
   const newEntry = `${target} ${errorCode}`;
@@ -663,9 +690,10 @@ app.post('/api/blocked-transports', async (req, res) => {
 app.delete('/api/blocked-transports', async (req, res) => {
   const fs = require('fs');
   const blockFile = '/etc/postfix/blocked_transports';
-  const { target } = req.body;
+  const target = String((req.body || {}).target || '').trim().toLowerCase();
 
   if (!target) return res.status(400).json({ error: 'Target is required' });
+  if (!DOMAIN_RE.test(target) && !EMAIL_RE.test(target)) return res.status(400).json({ error: 'Invalid target' });
 
   if (!isLinux) {
     console.log(`Mock Delete Block: ${target}`);
@@ -719,10 +747,9 @@ app.get(/(.*)/, (req, res) => {
   }
 });
 
-app.listen(PORT, '0.0.0.0', async () => {
+app.listen(PORT, HOST, async () => {
   console.log(`Backend API Server is LIVE!`);
-  console.log(`Listening on all network interfaces (Port ${PORT})`);
-  console.log(`Access the dashboard via your server's public IP address in your browser.`);
+  console.log(`Listening on http://${HOST}:${PORT}${AUTH_USER ? ' (login required)' : ''}`);
   
   if (isLinux) {
     try {

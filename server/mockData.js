@@ -1,14 +1,31 @@
+// Sample data for DEMO_MODE. Same shape as the live /api/stats response. All values are fake.
 const mockData = {
-  totalBounces: 207,
-  gmailBounces: 112,
-  outlookBounces: 45,
-  yahooBounces: 30,
   totalSent: 24655,
   totalDelivered: 24359,
-  totalDeferred: 47,
+  totalErrors: 296,
+  totalBouncesOnly: 207,
+  totalDeferredOnly: 89,
+
+  gmailBounces: 112,
+  gmailBouncesOnly: 81,
+  gmailDeferredOnly: 31,
+
+  yahooBounces: 30,
+  yahooBouncesOnly: 18,
+  yahooDeferredOnly: 12,
+
+  outlookBounces: 45,
+  outlookBouncesOnly: 29,
+  outlookDeferredOnly: 16,
+
+  otherBounces: 109,
+  otherBouncesOnly: 79,
+  otherDeferredOnly: 30,
+
   totalInvalid: 12,
   activeQueue: 18,
-  totalSpam: 0,
+  outgoingSpamBounces: 7,
+  incomingSpam: 143,
   topBouncedDomainsGmail: [
     { domain: 'example.com', count: 32 },
     { domain: 'test.org', count: 18 },
@@ -62,6 +79,13 @@ const mockData = {
     { domain: 'mail.com', count: 4 },
     { domain: 'yandex.com', count: 3 }
   ],
+  topSenderEmailsVolume: [
+    { email: 'newsletter@demo-company.example', count: 9120 },
+    { email: 'sales@demo-company.example', count: 6410 },
+    { email: 'support@demo-company.example', count: 4870 },
+    { email: 'billing@demo-company.example', count: 2330 },
+    { email: 'hr@demo-company.example', count: 1925 }
+  ],
   historicalData: Array.from({ length: 30 }).map((_, i) => {
     const date = new Date();
     date.setDate(date.getDate() - (29 - i));
@@ -78,6 +102,40 @@ const mockData = {
       spam: Math.floor(sent * 0.0005)
     };
   })
+};
+
+// Demo rows for the log pages (/api/logs). Deterministic, all addresses fake.
+const DEMO_SENDERS = ['newsletter', 'sales', 'support', 'billing', 'hr', 'info', 'marketing', 'noreply'];
+const DEMO_REASONS = {
+  bounced: ['550 5.1.1 The email account that you tried to reach does not exist', '552 5.2.2 Mailbox full', '554 5.7.1 Message rejected as spam'],
+  deferred: ['421 4.7.0 Try again later, closing connection', '451 4.7.1 Greylisted, please try again', '450 4.2.0 Temporary rate limit']
+};
+const PROVIDER_DOMAIN = { gmail: 'gmail.com', yahoo: 'yahoo.com', outlook: 'outlook.com', other: 'customer-mail.example' };
+
+mockData.buildMockLogs = (type = 'errors', search = '') => {
+  const now = Date.now();
+  let rows;
+  if (type === 'sender_volume') {
+    rows = DEMO_SENDERS.map((name, i) => {
+      const sent = 9000 - i * 1100;
+      return { email: `${name}@demo-company.example`, count: sent + 40 - i * 3, sent_count: sent, bounced_count: 25 - i * 2, deferred_count: 15 - i };
+    });
+  } else {
+    rows = Array.from({ length: 25 }).map((_, i) => {
+      const status = type === 'sent' ? 'sent' : (i % 3 === 0 ? 'deferred' : 'bounced');
+      const domain = PROVIDER_DOMAIN[type] || ['gmail.com', 'yahoo.com', 'outlook.com', 'customer-mail.example'][i % 4];
+      const reasons = DEMO_REASONS[status] || ['250 2.0.0 OK queued'];
+      return {
+        date: new Date(now - i * 7 * 60000).toISOString().replace('T', ' ').substring(0, 19),
+        queue_id: (0xA1B2C3 + i * 977).toString(16).toUpperCase(),
+        email: `user${i + 1}@${domain}`,
+        status,
+        reason: type === 'spam' || type === 'outgoing_spam' ? '554 5.7.1 Message rejected as spam' : reasons[i % reasons.length]
+      };
+    });
+  }
+  if (search) rows = rows.filter(r => r.email.includes(String(search).toLowerCase()));
+  return rows;
 };
 
 module.exports = mockData;
